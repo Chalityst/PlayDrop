@@ -62,7 +62,7 @@ input{display:none}
 </div>
 <div class=scrim id=scrim></div>
 <div class=sheet id=sheet><div class=grab></div><h2>On {{HOST}}</h2><div class=list id=list>{{ROWS}}</div></div>
-<div class=dlg id=dlg><h3 id=dfrom></h3><div class=sz>sent you a file</div><div class=fn id=dname></div><div class=sz id=dsize></div>
+<div class=dlg id=dlg><h3 id=dfrom></h3><div class=sz id=dsub>sent you a file</div><div class=fn id=dname></div><div class=sz id=dsize></div>
  <div class=row><button class=btn2 id=dno>Ignore</button><a class=btn1 id=dyes download>Save</a></div></div>
 <script>
 
@@ -133,7 +133,12 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden)hello()});
 
 // ---- incoming ----
 function showNext(){if(dlg.classList.contains('open')||!inbox.length)return;const o=inbox.shift();pulse=1;
- dfrom.textContent=o.from;dname.textContent=o.name;dsize.textContent=o.size;dyes.href='/'+encodeURIComponent(o.name);
+ const N=o.names||[o.name],many=N.length>1;dfrom.textContent=o.from;
+ dsub.textContent=many?'sent you '+N.length+' files':'sent you a file';
+ dname.textContent=many?N.slice(0,3).join(', ')+(N.length>3?' +'+(N.length-3)+' more':''):N[0];dsize.textContent=o.size;
+ dyes.textContent=many?'Save all (.zip)':'Save';
+ dyes.href=many?'/zip?'+N.map(n=>'n='+encodeURIComponent(n)).join('&')+'&z='+encodeURIComponent('PlayDrop from '+o.from+'.zip')
+  :'/'+encodeURIComponent(N[0]);
  dlg.classList.add('open');scrim.classList.add('open')}
 const closeDlg=()=>{dlg.classList.remove('open');scrim.classList.remove('open');setTimeout(showNext,300)};
 dno.onclick=closeDlg;dyes.addEventListener('click',()=>setTimeout(closeDlg,100));
@@ -152,7 +157,7 @@ const PIECE=8*1048576,PAR=3,TRIES=6;
 function putPiece(url,blob,onp){return new Promise((ok,no)=>{const q=new XMLHttpRequest();q.open('PUT',url);
  q.upload.onprogress=e=>onp(e.loaded);q.onload=()=>q.status<300?ok():no(q.status);q.onerror=q.ontimeout=()=>no(0);q.send(blob)})}
 async function send(to,n,files){const ring=n.querySelector('circle'),s=n.querySelector('.st');
- if(!files.length){s.textContent='No file received';return}
+ if(!files.length){s.textContent='No file received';return}const sent=[];
  for(const file of files){s.textContent='Starting '+file.name+'…';
   const id=Math.random().toString(36).slice(2)+Date.now().toString(36),name=encodeURIComponent(file.name);
   const qs='?id='+id+'&total='+file.size+'&to='+encodeURIComponent(to)+'&from='+encodeURIComponent(me.name);
@@ -165,6 +170,9 @@ async function send(to,n,files){const ring=n.querySelector('circle'),s=n.querySe
     catch(e){got[i]=0;if(a>=TRIES)throw e;s.textContent='Reconnecting…';await new Promise(w=>setTimeout(w,1000*a))}}}}
   try{await Promise.all(Array.from({length:Math.min(PAR,count)},worker));
    const r=await fetch('/done/'+name+qs,{method:'POST'});if(!r.ok)throw r.status;
-   last=0;show();s.textContent='✓ Sent'}catch(e){s.textContent='Failed'+(e?' ('+e+')':'');break}}
+   last=0;show();sent.push((await r.json()).name);s.textContent='✓ Sent'+(files.length>1?' '+sent.length+'/'+files.length:'')}
+  catch(e){s.textContent='Failed'+(e?' ('+e+')':'');break}}
+ if(sent.length)try{await fetch('/offer',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({to,from:me.name,names:sent})})}catch(e){}  // one notice for the whole batch
  pulse=1;setTimeout(()=>{ring.style.strokeDashoffset=302;s.textContent=''},2500);hello()}
 </script></body></html>

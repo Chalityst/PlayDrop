@@ -3,7 +3,7 @@
 Run:  python playdrop.py [folder] [port]
 Open the printed URL in Safari on the iPhone (same Wi-Fi).
 """
-import html, json, os, socket, sys, threading, time, urllib.parse
+import html, json, os, shutil, socket, sys, threading, time, urllib.parse, zipfile
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "shared"))
@@ -51,6 +51,13 @@ class H(BaseHTTPRequestHandler):
             return self.reply(body, "text/html; charset=utf-8")
         if path == "list":
             return self.reply(file_rows().encode(), "text/html; charset=utf-8")
+        if path == "zip":
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            try: fps = [safe_path(os.path.basename(n)) for n in qs.get("n", [])]
+            except PermissionError: return self.send_error(403)
+            fps = list(dict.fromkeys(p for p in fps if os.path.isfile(p)))
+            if not fps: return self.send_error(404)
+            return self.send_zip(fps, os.path.basename(qs.get("z", ["PlayDrop.zip"])[0]) or "PlayDrop.zip")
         try: fp = safe_path(path)
         except PermissionError: return self.send_error(403)
         if not os.path.isfile(fp): return self.send_error(404)
@@ -75,6 +82,36 @@ class H(BaseHTTPRequestHandler):
                     self.wfile.write(buf); left -= len(buf)
             except (ConnectionResetError, BrokenPipeError): pass
 
+    def send_zip(self, fps, name):
+        """Stream files as one uncompressed ZIP: videos don't shrink, so storing starts instantly and needs no temp space."""
+        self.send_response(200); self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(name))
+        self.end_headers(); self.close_connection = True  # no Content-Length: the end of the connection ends the file
+        try:
+            with zipfile.ZipFile(self.wfile, "w", zipfile.ZIP_STORED, allowZip64=True) as zf:
+                for fp in fps:
+                    zi = zipfile.ZipInfo.from_file(fp, os.path.basename(fp))
+                    with open(fp, "rb") as src, zf.open(zi, "w", force_zip64=True) as dst:
+                        shutil.copyfileobj(src, dst, CHUNK)
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError): pass
+
+    def read_json(self):
+        return json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 65536)))
+
+    def post_offer(self):
+        """Sender finished a batch: tell the receiver once, listing every file."""
+        try: o = self.read_json(); names = [os.path.basename(safe_path(os.path.basename(str(n)))) for n in o["names"]][:500]
+        except (ValueError, KeyError, TypeError, PermissionError): return self.send_error(400)
+        names = [n for n in names if os.path.isfile(os.path.join(ROOT, n))]
+        if not names: return self.send_error(404)
+        offer = {"from": str(o.get("from", "?"))[:40], "names": names,
+                 "size": human(sum(os.path.getsize(os.path.join(ROOT, n)) for n in names))}
+        to = str(o.get("to", "host"))
+        with LOCK:
+            if to == "host": HOST_INBOX.append(offer); del HOST_INBOX[:-20]
+            elif to in PEERS: PEERS[to]["inbox"].append(offer)
+        self.reply(b"{}", "application/json")
+
     def reply(self, body, ctype):
         self.send_response(200); self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", len(body)); self.end_headers(); self.wfile.write(body)
@@ -85,8 +122,9 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         """Heartbeat: register this device, return the other devices and any files sent to it."""
         if self.path.startswith("/done/"): return self.finish_upload()
+        if self.path == "/offer": return self.post_offer()
         if self.path != "/hello": return self.send_error(404)
-        try: me = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096)))
+        try: me = self.read_json()
         except ValueError: return self.send_error(400)
         now, local = time.time(), self.is_local()
         with LOCK:
@@ -136,11 +174,7 @@ class H(BaseHTTPRequestHandler):
         with LOCK:
             while os.path.exists(fp): fp = f"{base} ({i}){ext}"; i += 1  # iPhones reuse IMG_xxxx names
             os.replace(part, fp)
-            offer = {"name": os.path.basename(fp), "size": human(total), "from": qs.get("from", ["?"])[0][:40]}
-            to = qs.get("to", ["host"])[0]
-            if to == "host": HOST_INBOX.append(offer); del HOST_INBOX[:-20]
-            elif to in PEERS: PEERS[to]["inbox"].append(offer)
-        self.reply(json.dumps(offer).encode(), "application/json")
+        self.reply(json.dumps({"name": os.path.basename(fp)}).encode(), "application/json")
 
 
 def lan_ip():
