@@ -16,8 +16,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%}
 .peer{display:flex;flex-direction:column;align-items:center;gap:6px;cursor:pointer;user-select:none;width:120px;animation:in .45s cubic-bezier(.2,.9,.3,1.3)}
 @keyframes in{from{opacity:0;transform:scale(.6)}}
 .orb{position:relative;width:88px;height:88px;border-radius:50%;display:grid;place-items:center;
- background:var(--glass);border:1px solid var(--edge);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
- box-shadow:-3px 0 18px rgba(255,40,90,.35),3px 0 18px rgba(40,200,255,.35),0 10px 40px rgba(79,140,255,.25);transition:transform .25s}
+ background:var(--card);border:1px solid var(--edge);box-shadow:0 10px 30px rgba(79,140,255,.22);transition:transform .25s}
 .peer:active .orb,.peer.on .orb{transform:scale(1.08)}
 .orb svg.ic{width:38px;height:38px;stroke:var(--fg)}
 .ring{position:absolute;inset:-6px;width:100px;height:100px;transform:rotate(-90deg)}
@@ -27,7 +26,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%}
 .me{margin-top:auto;display:flex;flex-direction:column;align-items:center;gap:8px}
 .logo{width:50px;height:50px}.known{color:var(--mut);font-size:14px}
 .known b{color:var(--fg);background:var(--glass);border:1px solid var(--edge);border-radius:6px;padding:2px 8px;cursor:pointer}
-.pill{border:1px solid var(--edge);background:var(--glass);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);
+.pill{border:1px solid var(--edge);background:var(--card);
  color:var(--fg);border-radius:999px;padding:8px 16px;font:inherit;cursor:pointer}
 .pill b{color:var(--acc);font-weight:600}
 .sheet{position:fixed;left:0;right:0;bottom:0;max-height:72vh;background:var(--bg);border-radius:22px 22px 0 0;border-top:1px solid var(--edge);
@@ -44,7 +43,7 @@ canvas{position:fixed;inset:0;width:100%;height:100%}
 .scrim{position:fixed;inset:0;background:rgba(0,0,0,.35);opacity:0;pointer-events:none;transition:.3s;z-index:4}.scrim.open{opacity:1;pointer-events:auto}
 .dlg{position:fixed;left:50%;top:50%;width:min(340px,calc(100% - 32px));transform:translate(-50%,-40%) scale(.95);opacity:0;pointer-events:none;
  background:var(--card);border:1px solid var(--edge);border-radius:20px;padding:22px;z-index:6;transition:.25s;text-align:center;
- box-shadow:-4px 0 30px rgba(255,40,90,.18),4px 0 30px rgba(40,200,255,.18),0 20px 60px rgba(0,0,0,.4)}
+ box-shadow:0 20px 60px rgba(0,0,0,.4)}
 .dlg.open{opacity:1;transform:translate(-50%,-50%);pointer-events:auto}
 .dlg h3{margin:0 0 4px;font-size:17px}.dlg .fn{margin:14px 0 4px;font-weight:600;word-break:break-all}
 .row{display:flex;gap:10px;margin-top:18px}.row>*{flex:1;padding:11px;border-radius:12px;border:0;font:600 15px system-ui;cursor:pointer;text-decoration:none;text-align:center}
@@ -67,20 +66,19 @@ input{display:none}
  <div class=row><button class=btn2 id=dno>Ignore</button><a class=btn1 id=dyes download>Save</a></div></div>
 <script>
 
-// ---- waves with chromatic aberration ----
-const cv=c,x=cv.getContext('2d'),dark=matchMedia('(prefers-color-scheme:dark)').matches;let W,H,D,pulse=0;
-function rs(){D=devicePixelRatio||1;W=cv.width=innerWidth*D;H=cv.height=innerHeight*D}rs();addEventListener('resize',rs);
-const CH=dark?[[255,40,110],[40,230,160],[60,130,255]]:[[255,0,90],[0,190,140],[40,100,255]];
-function frame(t){t/=1000;x.clearRect(0,0,W,H);x.globalCompositeOperation=dark?'lighter':'multiply';
- const cx=W/2,cy=H*.86,max=Math.hypot(W,H)*.75,gap=90*D,n=Math.ceil(max/gap)+1,sp=(t*38*D)%gap,ab=(2.5+Math.sin(t*1.3)*1.5+pulse*10)*D;
- for(let k=0;k<3;k++){const [r,g,b]=CH[k],o=(k-1)*ab;
-  for(let i=0;i<n;i++){const R=i*gap+sp;if(R<30*D)continue;
-   const fade=1-R/max;if(fade<=0)continue;const damp=Math.min(1,R/(260*D));
-   const a=(dark?.38:.28)*fade*fade*(1+pulse*1.5);x.beginPath();
-   for(let s=0;s<=120;s++){const th=Math.PI+s/120*Math.PI*2,wob=(Math.sin(th*6+t*1.6+i)*3*D*fade+Math.sin(th*3-t)*2*D)*damp;
-    const rr=R+wob+o*Math.cos(th-t*.4),px=cx+Math.cos(th)*(rr+o),py=cy+Math.sin(th)*rr;s?x.lineTo(px,py):x.moveTo(px,py)}
-   x.strokeStyle=`rgba(${r},${g},${b},${a})`;x.lineWidth=1.4*D;x.stroke()}}
- x.globalCompositeOperation='source-over';pulse*=.96;requestAnimationFrame(frame)}
+// ---- waves (single pass, capped resolution, ~30 fps: light on the GPU while big uploads run) ----
+const cv=c,x=cv.getContext('2d',{alpha:true}),dark=matchMedia('(prefers-color-scheme:dark)').matches;let W,H,D,pulse=0,lastF=0;
+function rs(){D=Math.min(devicePixelRatio||1,1.5);W=cv.width=innerWidth*D|0;H=cv.height=innerHeight*D|0}rs();addEventListener('resize',rs);
+const RGB=dark?'79,140,255':'40,100,255',SEG=64;
+function frame(t){requestAnimationFrame(frame);if(t-lastF<32)return;lastF=t;t/=1000;x.clearRect(0,0,W,H);
+ const cx=W/2,cy=H*.86,max=Math.hypot(W,H)*.75,gap=90*D,n=Math.ceil(max/gap)+1,sp=(t*38*D)%gap;x.lineWidth=1.4*D;
+ for(let i=0;i<n;i++){const R=i*gap+sp;if(R<30*D)continue;
+  const fade=1-R/max;if(fade<=0)continue;const damp=Math.min(1,R/(260*D));
+  x.beginPath();
+  for(let s=0;s<=SEG;s++){const th=Math.PI+s/SEG*Math.PI*2,rr=R+(Math.sin(th*6+t*1.6+i)*3*D*fade+Math.sin(th*3-t)*2*D)*damp;
+   const px=cx+Math.cos(th)*rr,py=cy+Math.sin(th)*rr;s?x.lineTo(px,py):x.moveTo(px,py)}
+  x.strokeStyle=`rgba(${RGB},${(dark?.45:.35)*fade*fade*(1+pulse*1.5)})`;x.stroke()}
+ pulse*=.94}
 requestAnimationFrame(frame);
 
 // ---- identity: random name, remembered on this device ----
@@ -148,12 +146,24 @@ scrim.onclick=()=>{if(dlg.classList.contains('open'))closeDlg();else tog(false)}
 let y0;sheet.addEventListener('touchstart',e=>y0=e.touches[0].clientY);sheet.addEventListener('touchend',e=>{if(e.changedTouches[0].clientY-y0>60)tog(false)});
 
 // ---- upload ----
+// Big files (4K60 video is GBs) go up in 8 MB pieces, 3 at a time, each retried on Wi-Fi hiccups,
+// so a drop costs one piece instead of the whole file.
+const PIECE=8*1048576,PAR=3,TRIES=6;
+function putPiece(url,blob,onp){return new Promise((ok,no)=>{const q=new XMLHttpRequest();q.open('PUT',url);
+ q.upload.onprogress=e=>onp(e.loaded);q.onload=()=>q.status<300?ok():no(q.status);q.onerror=q.ontimeout=()=>no(0);q.send(blob)})}
 async function send(to,n,files){const ring=n.querySelector('circle'),s=n.querySelector('.st');
- for(const file of files){await new Promise(ok=>{
-  const q=new XMLHttpRequest(),t0=Date.now();
-  q.open('PUT','/upload/'+encodeURIComponent(file.name)+'?to='+encodeURIComponent(to)+'&from='+encodeURIComponent(me.name));
-  q.upload.onprogress=e=>{const r=e.loaded/e.total,mb=e.loaded/1048576/((Date.now()-t0)/1000||1);
-   ring.style.strokeDashoffset=302*(1-r);pulse=Math.min(1,pulse+.02);s.textContent=Math.round(r*100)+'% · '+mb.toFixed(1)+' MB/s'};
-  q.onload=()=>{s.textContent=q.status<300?'✓ Sent':'Failed';ok()};q.onerror=()=>{s.textContent='Failed';ok()};q.send(file)})}
+ for(const file of files){
+  const id=Math.random().toString(36).slice(2)+Date.now().toString(36),name=encodeURIComponent(file.name);
+  const qs='?id='+id+'&total='+file.size+'&to='+encodeURIComponent(to)+'&from='+encodeURIComponent(me.name);
+  const count=Math.max(1,Math.ceil(file.size/PIECE)),got=new Float64Array(count),t0=Date.now();let next=0,last=0;
+  const show=()=>{const now=Date.now();if(now-last<250)return;last=now;let sent=0;for(const g of got)sent+=g;
+   const r=file.size?sent/file.size:1,mb=sent/1048576/((now-t0)/1000||1);
+   ring.style.strokeDashoffset=302*(1-r);s.textContent=Math.round(r*100)+'% · '+mb.toFixed(1)+' MB/s'};
+  async function worker(){while(next<count){const i=next++,off=i*PIECE,blob=file.slice(off,off+PIECE);
+   for(let a=1;;a++){try{await putPiece('/upload/'+name+qs+'&off='+off,blob,l=>{got[i]=l;show()});got[i]=blob.size;break}
+    catch(e){got[i]=0;if(a>=TRIES)throw e;s.textContent='Reconnecting…';await new Promise(w=>setTimeout(w,1000*a))}}}}
+  try{await Promise.all(Array.from({length:Math.min(PAR,count)},worker));
+   const r=await fetch('/done/'+name+qs,{method:'POST'});if(!r.ok)throw r.status;
+   last=0;show();s.textContent='✓ Sent'}catch(e){s.textContent='Failed';break}}
  pulse=1;setTimeout(()=>{ring.style.strokeDashoffset=302;s.textContent=''},2500);hello()}
 </script></body></html>

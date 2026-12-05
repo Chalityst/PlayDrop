@@ -8,7 +8,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 ROOT = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "shared"))
 PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
-CHUNK = 1024 * 1024
+CHUNK = 4 * 1024 * 1024  # disk/socket I/O block
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.makedirs(ROOT, exist_ok=True)
 PEERS, HOST_INBOX, LOCK = {}, [], threading.Lock()  # id -> {name, type, seen, local, inbox}
@@ -84,6 +84,7 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """Heartbeat: register this device, return the other devices and any files sent to it."""
+        if self.path.startswith("/done/"): return self.finish_upload()
         if self.path != "/hello": return self.send_error(404)
         try: me = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096)))
         except ValueError: return self.send_error(400)
@@ -100,25 +101,46 @@ class H(BaseHTTPRequestHandler):
             out, inbox[:] = list(inbox), []
         self.reply(json.dumps({"peers": peers, "inbox": out, "count": len(list_files())}).encode(), "application/json")
 
-    def do_PUT(self):
-        if not self.path.startswith("/upload/"): return self.send_error(404)
+    def upload_target(self, prefix):
+        """Parse /<prefix>/<name>?id=..  ->  (final path, part path, query)."""
         u = urllib.parse.urlsplit(self.path); qs = urllib.parse.parse_qs(u.query)
-        to, sender = qs.get("to", ["host"])[0], qs.get("from", ["?"])[0][:40]
-        try: fp = safe_path(os.path.basename(urllib.parse.unquote(u.path[8:])))
-        except PermissionError: return self.send_error(403)
+        uid = "".join(ch for ch in qs.get("id", [""])[0] if ch.isalnum())[:40]
+        fp = safe_path(os.path.basename(urllib.parse.unquote(u.path[len(prefix):])))
+        if not uid or not os.path.basename(fp): raise PermissionError
+        return fp, fp + "." + uid + ".part", qs
+
+    def do_PUT(self):
+        """One piece of a chunked upload, written at its offset. Pieces may arrive in parallel or be retried."""
+        if not self.path.startswith("/upload/"): return self.send_error(404)
+        try: fp, part, qs = self.upload_target("/upload/"); off = int(qs.get("off", ["0"])[0])
+        except (PermissionError, ValueError): self.close_connection = True; return self.send_error(403)
         left = int(self.headers.get("Content-Length", 0))
-        with open(fp + ".part", "wb") as f:
+        fd = os.open(part, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))  # no truncate: other pieces share it
+        buf = memoryview(bytearray(CHUNK))
+        try:
+            os.lseek(fd, off, os.SEEK_SET)
             while left > 0:
-                buf = self.rfile.read(min(CHUNK, left))
-                if not buf: break
-                f.write(buf); left -= len(buf)
-        if left: os.remove(fp + ".part"); return self.send_error(400, "Incomplete upload")
-        os.replace(fp + ".part", fp)
-        offer = {"name": os.path.basename(fp), "size": human(os.path.getsize(fp)), "from": sender}
+                n = self.rfile.readinto(buf[:min(CHUNK, left)])
+                if not n: break
+                os.write(fd, buf[:n]); left -= n
+        except OSError: pass
+        finally: os.close(fd)
+        if left: self.close_connection = True; return self.send_error(400, "Incomplete piece")
+        self.send_response(200); self.send_header("Content-Length", 0); self.end_headers()
+
+    def finish_upload(self):
+        try: fp, part, qs = self.upload_target("/done/"); total = int(qs.get("total", ["-1"])[0])
+        except (PermissionError, ValueError): return self.send_error(403)
+        if not os.path.isfile(part) or os.path.getsize(part) != total: return self.send_error(409, "Size mismatch")
+        base, ext = os.path.splitext(fp); i = 1
         with LOCK:
+            while os.path.exists(fp): fp = f"{base} ({i}){ext}"; i += 1  # iPhones reuse IMG_xxxx names
+            os.replace(part, fp)
+            offer = {"name": os.path.basename(fp), "size": human(total), "from": qs.get("from", ["?"])[0][:40]}
+            to = qs.get("to", ["host"])[0]
             if to == "host": HOST_INBOX.append(offer); del HOST_INBOX[:-20]
             elif to in PEERS: PEERS[to]["inbox"].append(offer)
-        self.send_response(200); self.send_header("Content-Length", 0); self.end_headers()
+        self.reply(json.dumps(offer).encode(), "application/json")
 
 
 def lan_ip():
@@ -129,12 +151,24 @@ def lan_ip():
 
 
 if __name__ == "__main__":
+    for n in os.listdir(ROOT):  # leftovers from uploads abandoned over a day ago
+        p = os.path.join(ROOT, n)
+        if n.endswith(".part") and time.time() - os.path.getmtime(p) > 86400:
+            try: os.remove(p)
+            except OSError: pass
     ip = lan_ip()
     LOCAL_IPS = {"127.0.0.1", "::1", ip}
 
     class Server(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = False  # on Windows reuse lets a 2nd copy silently share the port
+        request_queue_size = 32
+
+        def server_bind(self):
+            for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):  # bigger TCP windows for Wi-Fi throughput
+                try: self.socket.setsockopt(socket.SOL_SOCKET, opt, 4 * 1024 * 1024)
+                except OSError: pass
+            super().server_bind()
 
     srv = Server(("0.0.0.0", PORT), H)
     print(f"Sharing: {ROOT}\nOpen on iPhone: http://{ip}:{PORT}")
