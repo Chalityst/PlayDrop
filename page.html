@@ -111,7 +111,7 @@ function render(list){
    n.innerHTML=`<input type=file multiple><div class=orb><svg class=ring viewBox="0 0 100 100"><circle cx=50 cy=50 r=48 /></svg>
     <svg class=ic viewBox="0 0 24 24" fill=none stroke-width=1.6 stroke-linecap=round stroke-linejoin=round></svg></div>
     <div class=name></div><div class=dev></div><div class=st></div>`;
-   const inp=n.querySelector('input');inp.onchange=()=>{send(p.id,n,inp.files);inp.value=''};
+   const inp=n.querySelector('input');inp.onchange=()=>{const fs=[...inp.files];inp.value='';send(p.id,n,fs)};// copy first: Safari empties the list on clear
    n.addEventListener('dragover',e=>{e.preventDefault();n.classList.add('on')});
    n.addEventListener('dragleave',()=>n.classList.remove('on'));
    n.addEventListener('drop',e=>{e.preventDefault();n.classList.remove('on');send(p.id,n,e.dataTransfer.files)});
@@ -152,7 +152,8 @@ const PIECE=8*1048576,PAR=3,TRIES=6;
 function putPiece(url,blob,onp){return new Promise((ok,no)=>{const q=new XMLHttpRequest();q.open('PUT',url);
  q.upload.onprogress=e=>onp(e.loaded);q.onload=()=>q.status<300?ok():no(q.status);q.onerror=q.ontimeout=()=>no(0);q.send(blob)})}
 async function send(to,n,files){const ring=n.querySelector('circle'),s=n.querySelector('.st');
- for(const file of files){
+ if(!files.length){s.textContent='No file received';return}
+ for(const file of files){s.textContent='Starting '+file.name+'…';
   const id=Math.random().toString(36).slice(2)+Date.now().toString(36),name=encodeURIComponent(file.name);
   const qs='?id='+id+'&total='+file.size+'&to='+encodeURIComponent(to)+'&from='+encodeURIComponent(me.name);
   const count=Math.max(1,Math.ceil(file.size/PIECE)),got=new Float64Array(count),t0=Date.now();let next=0,last=0;
@@ -164,6 +165,6 @@ async function send(to,n,files){const ring=n.querySelector('circle'),s=n.querySe
     catch(e){got[i]=0;if(a>=TRIES)throw e;s.textContent='Reconnecting…';await new Promise(w=>setTimeout(w,1000*a))}}}}
   try{await Promise.all(Array.from({length:Math.min(PAR,count)},worker));
    const r=await fetch('/done/'+name+qs,{method:'POST'});if(!r.ok)throw r.status;
-   last=0;show();s.textContent='✓ Sent'}catch(e){s.textContent='Failed';break}}
+   last=0;show();s.textContent='✓ Sent'}catch(e){s.textContent='Failed'+(e?' ('+e+')':'');break}}
  pulse=1;setTimeout(()=>{ring.style.strokeDashoffset=302;s.textContent=''},2500);hello()}
 </script></body></html>
