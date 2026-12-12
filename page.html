@@ -47,7 +47,8 @@ canvas{position:fixed;inset:0;width:100%;height:100%}
 .dlg.open{opacity:1;transform:translate(-50%,-50%);pointer-events:auto}
 .dlg h3{margin:0 0 4px;font-size:17px}.dlg .fn{margin:14px 0 4px;font-weight:600;word-break:break-all}
 .row{display:flex;gap:10px;margin-top:18px}.row>*{flex:1;padding:11px;border-radius:12px;border:0;font:600 15px system-ui;cursor:pointer;text-decoration:none;text-align:center}
-.btn2{background:var(--glass);color:var(--fg);border:1px solid var(--edge)}.btn1{background:var(--acc);color:#fff}
+.btn2{background:var(--glass);color:var(--fg);border:1px solid var(--edge)}.btn1{background:var(--acc);color:#fff}.btn1.off{opacity:.5;pointer-events:none}
+.bar{height:6px;border-radius:3px;background:var(--glass);border:1px solid var(--edge);margin-top:12px;overflow:hidden}.bar i{display:block;height:100%;width:0;background:var(--acc)}
 input{display:none}
 </style></head><body>
 <canvas id=c></canvas>
@@ -63,7 +64,7 @@ input{display:none}
 <div class=scrim id=scrim></div>
 <div class=sheet id=sheet><div class=grab></div><h2>On {{HOST}}</h2><div class=list id=list>{{ROWS}}</div></div>
 <div class=dlg id=dlg><h3 id=dfrom></h3><div class=sz id=dsub>sent you a file</div><div class=fn id=dname></div><div class=sz id=dsize></div>
- <div class=row><button class=btn2 id=dno>Ignore</button><a class=btn1 id=dyes download>Save</a></div></div>
+ <div class=bar id=bar hidden><i id=barf></i></div><div class=row><button class=btn2 id=dno>Ignore</button><a class=btn1 id=dyes download>Save</a></div></div>
 <script>
 
 // ---- waves (single pass, capped resolution, ~30 fps: light on the GPU while big uploads run) ----
@@ -136,12 +137,43 @@ function showNext(){if(dlg.classList.contains('open')||!inbox.length)return;cons
  const N=o.names||[o.name],many=N.length>1;dfrom.textContent=o.from;
  dsub.textContent=many?'sent you '+N.length+' files':'sent you a file';
  dname.textContent=many?N.slice(0,3).join(', ')+(N.length>3?' +'+(N.length-3)+' more':''):N[0];dsize.textContent=o.size;
- dyes.textContent=many?'Save all (.zip)':'Save';
- dyes.href=many?'/zip?'+N.map(n=>'n='+encodeURIComponent(n)).join('&')+'&z='+encodeURIComponent('PlayDrop from '+o.from+'.zip')
-  :'/'+encodeURIComponent(N[0]);
+ bar.hidden=true;dyes.classList.remove('off');dno.textContent='Ignore';
+ if(many&&PHONE){dyes.textContent='Save all';dyes.removeAttribute('href');dyes.onclick=e=>{e.preventDefault();runQueue(N)}}
+ else{dyes.textContent=many?'Save all (.zip)':'Save';dyes.onclick=()=>setTimeout(closeDlg,100);
+  dyes.href=many?'/zip?'+N.map(n=>'n='+encodeURIComponent(n)).join('&')+'&z='+encodeURIComponent('PlayDrop from '+o.from+'.zip')
+   :'/'+encodeURIComponent(N[0])}
  dlg.classList.add('open');scrim.classList.add('open')}
-const closeDlg=()=>{dlg.classList.remove('open');scrim.classList.remove('open');setTimeout(showNext,300)};
-dno.onclick=closeDlg;dyes.addEventListener('click',()=>setTimeout(closeDlg,100));
+const closeDlg=()=>{if(queue){queue.abort();queue=null}dlg.classList.remove('open');scrim.classList.remove('open');setTimeout(showNext,300)};
+dno.onclick=closeDlg;
+
+// Phones get several files one at a time: download file 1 fully (with progress), let the user save it
+// (share sheet -> Save Video puts it in Photos), and only then start file 2.
+// Each file is held in memory until saved, so very large videos can fail on older phones.
+const PHONE=/iPhone|iPad|Android/.test(TYPE);let queue=null;
+const MIME={mov:'video/quicktime',mp4:'video/mp4',m4v:'video/x-m4v',jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',heic:'image/heic',gif:'image/gif'};
+const mime=n=>MIME[n.split('.').pop().toLowerCase()]||'application/octet-stream';
+function prog(got,total,t0){const r=total?got/total:0,mb=got/1048576/((Date.now()-t0)/1000||1);barf.style.width=r*100+'%';
+ dsize.textContent=(total?Math.round(r*100)+'% · ':'')+(got/1048576).toFixed(0)+(total?' / '+(total/1048576).toFixed(0):'')+' MB · '+mb.toFixed(1)+' MB/s'}
+async function saveFile(f){  // must start inside the tap: the share sheet needs a fresh user gesture
+ if(navigator.canShare&&navigator.canShare({files:[f]})){
+  try{await navigator.share({files:[f]});return true}catch(e){if(e.name==='AbortError')return false}}
+ const u=URL.createObjectURL(f),a=document.createElement('a');a.href=u;a.download=f.name;document.body.append(a);a.click();a.remove();
+ setTimeout(()=>URL.revokeObjectURL(u),60000);return true}
+const tapSave=f=>new Promise(ok=>{dyes.onclick=e=>{e.preventDefault();ok(saveFile(f))}});
+async function runQueue(N){const ac=queue=new AbortController();bar.hidden=false;dno.textContent='Cancel';
+ try{for(let i=0;i<N.length;i++){const name=N[i],tag=(i+1)+' of '+N.length;
+   dsub.textContent='Downloading '+tag;dname.textContent=name;barf.style.width=0;
+   dyes.textContent='Downloading…';dyes.classList.add('off');dyes.onclick=e=>e.preventDefault();
+   const r=await fetch('/'+encodeURIComponent(name),{signal:ac.signal});if(!r.ok)throw 'HTTP '+r.status;
+   const total=+r.headers.get('Content-Length')||0,t0=Date.now();let got=0,last=0;
+   const blob=await new Response(r.body.pipeThrough(new TransformStream({transform(c,ctl){got+=c.length;ctl.enqueue(c);
+    const now=Date.now();if(now-last>250){last=now;prog(got,total,t0)}}}))).blob();
+   prog(got,total,t0);const f=new File([blob],name,{type:mime(name)});
+   dsub.textContent='Ready '+tag;dyes.classList.remove('off');
+   do{dyes.textContent='Save';if(ac.signal.aborted)return}while(!await tapSave(f))}  // cancelled share sheet: offer Save again
+ }catch(e){if(ac.signal.aborted)return;dsub.textContent='Download failed';dsize.textContent=e.message||String(e);
+  dyes.textContent='Close';dyes.classList.remove('off');await new Promise(ok=>dyes.onclick=e=>{e.preventDefault();ok()})}
+ if(queue===ac)closeDlg()}
 
 // ---- files sheet ----
 async function refreshList(){try{list.innerHTML=await (await fetch('/list')).text()}catch(e){}}
