@@ -70,14 +70,15 @@ input{display:none}
 // ---- waves (single pass, capped resolution, ~30 fps: light on the GPU while big uploads run) ----
 const cv=c,x=cv.getContext('2d',{alpha:true}),dark=matchMedia('(prefers-color-scheme:dark)').matches;let W,H,D,pulse=0,lastF=0;
 function rs(){D=Math.min(devicePixelRatio||1,1.5);W=cv.width=innerWidth*D|0;H=cv.height=innerHeight*D|0}rs();addEventListener('resize',rs);
-const RGB=dark?'79,140,255':'40,100,255',SEG=64;
+const RGB=dark?'79,140,255':'40,100,255',SEG=64,TH=[],CO=[],SI=[];
+for(let s=0;s<=SEG;s++){const th=Math.PI+s/SEG*Math.PI*2;TH[s]=th;CO[s]=Math.cos(th);SI[s]=Math.sin(th)}
 function frame(t){requestAnimationFrame(frame);if(t-lastF<32)return;lastF=t;t/=1000;x.clearRect(0,0,W,H);
  const cx=W/2,cy=H*.86,max=Math.hypot(W,H)*.75,gap=90*D,n=Math.ceil(max/gap)+1,sp=(t*38*D)%gap;x.lineWidth=1.4*D;
  for(let i=0;i<n;i++){const R=i*gap+sp;if(R<30*D)continue;
   const fade=1-R/max;if(fade<=0)continue;const damp=Math.min(1,R/(260*D));
   x.beginPath();
-  for(let s=0;s<=SEG;s++){const th=Math.PI+s/SEG*Math.PI*2,rr=R+(Math.sin(th*6+t*1.6+i)*3*D*fade+Math.sin(th*3-t)*2*D)*damp;
-   const px=cx+Math.cos(th)*rr,py=cy+Math.sin(th)*rr;s?x.lineTo(px,py):x.moveTo(px,py)}
+  for(let s=0;s<=SEG;s++){const th=TH[s],rr=R+(Math.sin(th*6+t*1.6+i)*3*D*fade+Math.sin(th*3-t)*2*D)*damp;
+   const px=cx+CO[s]*rr,py=cy+SI[s]*rr;s?x.lineTo(px,py):x.moveTo(px,py)}
   x.strokeStyle=`rgba(${RGB},${(dark?.45:.35)*fade*fade*(1+pulse*1.5)})`;x.stroke()}
  pulse*=.94}
 requestAnimationFrame(frame);
@@ -117,9 +118,10 @@ function render(list){
    n.addEventListener('dragleave',()=>n.classList.remove('on'));
    n.addEventListener('drop',e=>{e.preventDefault();n.classList.remove('on');send(p.id,n,e.dataTransfer.files)});
    peers.appendChild(n)}
+  const key=p.type+'\n'+p.name;if(n._key===key)continue;n._key=key;
   n.querySelector('.ic').innerHTML=icon(p.type);n.querySelector('.name').textContent=p.name;
   n.querySelector('.dev').textContent=p.id=='host'?'This PC':p.type}
- ht.textContent=list.length?'Tap a device to send files':'Open PlayDrop on other devices';
+ const h=list.length?'Tap a device to send files':'Open PlayDrop on other devices';if(ht.textContent!==h)ht.textContent=h;
 }
 
 // ---- heartbeat ----
@@ -127,7 +129,7 @@ const inbox=[];
 async function hello(){try{
  const r=await fetch('/hello',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:me.id,name:me.name,type:TYPE})});
  const j=await r.json();render(j.peers);
- if(+count.textContent!==j.count){count.textContent=j.count;refreshList()}
+ if(+count.textContent!==j.count){count.textContent=j.count;if(sheet.classList.contains('open'))refreshList()}
  inbox.push(...j.inbox);showNext()}catch(e){}}
 hello();setInterval(hello,2500);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)hello()});

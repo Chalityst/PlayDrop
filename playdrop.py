@@ -13,7 +13,16 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 os.makedirs(ROOT, exist_ok=True)
 PEERS, HOST_INBOX, LOCK = {}, [], threading.Lock()  # id -> {name, type, seen, local, inbox}
 
-PAGE = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "page.html"), encoding="utf-8").read()
+HOST = socket.gethostname()
+PAGE_HEAD, _, PAGE_TAIL = (open(os.path.join(HERE, "page.html"), encoding="utf-8").read()
+                           .replace("{{HOST}}", html.escape(HOST)).partition("{{ROWS}}"))
+TLS = threading.local()  # one reusable I/O buffer per connection thread
+
+
+def io_buf():
+    b = getattr(TLS, "buf", None)
+    if b is None: b = TLS.buf = memoryview(bytearray(CHUNK))
+    return b
 
 
 def human(n):
@@ -23,14 +32,22 @@ def human(n):
 
 
 def list_files():
-    return [n for n in sorted(os.listdir(ROOT)) if os.path.isfile(os.path.join(ROOT, n)) and not n.endswith(".part")]
+    """(name, size) of shared files. scandir gets type and size from the directory listing itself
+    (no per-file stat on Windows), which matters because every device polls this every 2.5 s."""
+    with os.scandir(ROOT) as it:
+        return sorted((e.name, e.stat().st_size) for e in it if not e.name.endswith(".part") and e.is_file())
+
+
+def count_files():
+    with os.scandir(ROOT) as it:
+        return sum(1 for e in it if not e.name.endswith(".part") and e.is_file())
 
 
 def file_rows():
     return "".join(
         f'<a href="/{urllib.parse.quote(n)}" download><span class=ic2>{html.escape(os.path.splitext(n)[1][1:5].upper() or "FILE")}</span>'
-        f'<span class=nm>{html.escape(n)}<br><span class=sz>{human(os.path.getsize(os.path.join(ROOT, n)))}</span></span><span class=dl>↓</span></a>'
-        for n in list_files()) or "<div class=empty>Drop files into the shared folder on your PC</div>"
+        f'<span class=nm>{html.escape(n)}<br><span class=sz>{human(sz)}</span></span><span class=dl>↓</span></a>'
+        for n, sz in list_files()) or "<div class=empty>Drop files into the shared folder on your PC</div>"
 
 
 def safe_path(name):
@@ -41,13 +58,19 @@ def safe_path(name):
 
 class H(BaseHTTPRequestHandler):
     timeout = 60  # drop idle/stalled connections
+    protocol_version = "HTTP/1.1"  # keep-alive: pieces and heartbeats reuse one TCP connection instead of a new one each
+    disable_nagle_algorithm = True  # headers and body go out as separate writes; don't let Nagle hold the second back
+
+    def send_error(self, *a, **k):
+        self.close_connection = True  # the request body may be unread: never reuse this connection
+        super().send_error(*a, **k)
 
     def do_GET(self):
         if self.path == "/favicon.ico":
-            self.send_response(204); self.end_headers(); return
+            self.send_response(204); self.send_header("Content-Length", 0); self.end_headers(); return
         path = urllib.parse.unquote(self.path.split("?")[0]).lstrip("/")
         if not path:
-            body = PAGE.replace("{{HOST}}", html.escape(socket.gethostname())).replace("{{ROWS}}", file_rows()).encode()
+            body = (PAGE_HEAD + file_rows() + PAGE_TAIL).encode()
             return self.reply(body, "text/html; charset=utf-8")
         if path == "list":
             return self.reply(file_rows().encode(), "text/html; charset=utf-8")
@@ -65,22 +88,30 @@ class H(BaseHTTPRequestHandler):
         rng = self.headers.get("Range")
         if rng and rng.startswith("bytes="):  # resume / streaming support
             a, _, b = rng[6:].partition("-")
-            start = int(a) if a else size - int(b)
-            end = int(b) if a and b else size - 1
+            try: start = int(a) if a else max(0, size - int(b)); end = min(int(b), size - 1) if a and b else size - 1
+            except ValueError: return self.send_error(400)
+            if start > end:  # a wrong Content-Length would desync a kept-alive connection
+                self.send_response(416); self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", 0); self.end_headers(); return
             self.send_response(206); self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         else:
             self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(os.path.basename(fp)))
         self.send_header("Accept-Ranges", "bytes"); self.send_header("Content-Length", end - start + 1); self.end_headers()
+        left = end - start + 1
         with open(fp, "rb") as f:
-            f.seek(start); left = end - start + 1
             try:
-                while left > 0:
-                    buf = f.read(min(CHUNK, left))
-                    if not buf: break
-                    self.wfile.write(buf); left -= len(buf)
-            except (ConnectionResetError, BrokenPipeError): pass
+                if hasattr(os, "sendfile"):  # Linux/macOS: kernel copies file -> socket, no Python loop
+                    left -= self.connection.sendfile(f, start, left)
+                else:
+                    f.seek(start); buf = io_buf()
+                    while left > 0:
+                        n = f.readinto(buf[:min(CHUNK, left)])
+                        if not n: break
+                        self.wfile.write(buf[:n]); left -= n
+            except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError): pass
+        if left: self.close_connection = True  # file shrank or client left: the connection is out of step
 
     def send_zip(self, fps, name):
         """Stream files as one uncompressed ZIP: videos don't shrink, so storing starts instantly and needs no temp space."""
@@ -96,7 +127,9 @@ class H(BaseHTTPRequestHandler):
         except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError): pass
 
     def read_json(self):
-        return json.loads(self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 65536)))
+        n = int(self.headers.get("Content-Length", 0))
+        if not 0 <= n <= 65536: raise ValueError("body too large")  # send_error then drops the connection
+        return json.loads(self.rfile.read(n))
 
     def post_offer(self):
         """Sender finished a batch: tell the receiver once, listing every file."""
@@ -134,10 +167,10 @@ class H(BaseHTTPRequestHandler):
             # The PC's own browser tabs are represented by the single "host" peer.
             peers = [{"id": k, "name": v["name"], "type": v["type"]} for k, v in PEERS.items()
                      if k != me.get("id") and not v["local"]]
-            if not local: peers.insert(0, {"id": "host", "name": socket.gethostname(), "type": "PC"})
+            if not local: peers.insert(0, {"id": "host", "name": HOST, "type": "PC"})
             inbox = HOST_INBOX if local else p["inbox"]
             out, inbox[:] = list(inbox), []
-        self.reply(json.dumps({"peers": peers, "inbox": out, "count": len(list_files())}).encode(), "application/json")
+        self.reply(json.dumps({"peers": peers, "inbox": out, "count": count_files()}).encode(), "application/json")
 
     def upload_target(self, prefix):
         """Parse /<prefix>/<name>?id=..  ->  (final path, part path, query)."""
@@ -154,7 +187,7 @@ class H(BaseHTTPRequestHandler):
         except (PermissionError, ValueError): self.close_connection = True; return self.send_error(403)
         left = int(self.headers.get("Content-Length", 0))
         fd = os.open(part, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0))  # no truncate: other pieces share it
-        buf = memoryview(bytearray(CHUNK))
+        buf = io_buf()
         try:
             os.lseek(fd, off, os.SEEK_SET)
             while left > 0:
